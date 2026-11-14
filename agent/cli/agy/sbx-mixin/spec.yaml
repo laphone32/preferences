@@ -1,0 +1,42 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: mixin
+
+displayName: Antigravity MCP Gateway (mixin)
+description: Allow mcp-gateway.docker.internal and wire sbx-mcp-bridge for sbx-managed MCP servers.
+version: "1.0.0"
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          - mcp-gateway.docker.internal
+
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: |
+            set -eu
+            mkdir -p /home/agent/.agents/skills /home/agent/.gemini/config /home/agent/.gemini/antigravity-cli
+            for link_path in /home/agent/.gemini/config/skills /home/agent/.gemini/antigravity-cli/skills; do
+              if [ -d "$link_path" ] && [ ! -L "$link_path" ]; then
+                rmdir "$link_path" 2>/dev/null || continue
+              fi
+              ln -sfn /home/agent/.agents/skills "$link_path"
+            done
+          user: agent
+          description: Bridge sbx shared skills (~/.agents/skills) to Antigravity CLI skill paths
+      files:
+        - path: /home/agent/.gemini/config/mcp_config.json
+          mode: "0600"
+          overwrite: false
+          content: |
+            {
+              "mcpServers": {
+                "mcp-gateway": {
+                  "command": "python3",
+                  "args": ["/usr/local/bin/sbx-mcp-bridge"]
+                }
+              }
+            }

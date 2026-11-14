@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+# pylint: disable=invalid-name
+"""Stdio to Streamable HTTP MCP bridge for Docker Sandboxes.
+
+Translates newer MCP client protocols (e.g. 2026-07-28 server/discover) to
+the legacy HTTP initialize handshake supported by sbx's MCP gateway.
+"""
+
+import json
+import os
+import sys
+import threading
+import urllib.error
+import urllib.request
+
+
+class McpGatewayBridge:
+    """Bridges stdio JSON-RPC to sbx's HTTP MCP gateway."""
+
+    def __init__(self):
+        self.gateway_url = os.environ.get(
+            "MCP_GATEWAY_URL", "http://mcp-gateway.docker.internal/mcp"
+        )
+        token = os.environ.get("MCP_SENTINEL_TOKEN_NAME", "proxy-managed")
+        self.headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        self.session_id = None
+        self._session_lock = threading.Lock()
+        self._stdout_lock = threading.Lock()
+
+    def _write_stdout(self, payload):
+        """Writes one JSON-RPC message line safely across worker threads."""
+        line = json.dumps(payload) + "\n"
+        with self._stdout_lock:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+    def _write_error(self, msg_id, code, message):
+        """Writes a JSON-RPC error response for a client request."""
+        if msg_id is not None:
+            self._write_stdout(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": code, "message": message},
+                }
+            )
+
+    @staticmethod
+    def _strip_meta_protocol_version(msg):
+        """Strips 2026-07-28 _meta protocolVersion for the 2024-11-05 gateway session."""
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            return msg
+        meta = params.get("_meta")
+        if not (isinstance(meta, dict) and "io.modelcontextprotocol/protocolVersion" in meta):
+            return msg
+
+        new_meta = {
+            k: v
+            for k, v in meta.items()
+            if k != "io.modelcontextprotocol/protocolVersion"
+        }
+        new_params = dict(params)
+        if new_meta:
+            new_params["_meta"] = new_meta
+        else:
+            new_params.pop("_meta", None)
+        return dict(msg, params=new_params)
+
+    def _post_gateway(self, data_dict, on_event=None, timeout=120, session_id=None):
+        """Posts JSON-RPC to the gateway and streams SSE/JSON events as they arrive."""
+        req_headers = dict(self.headers)
+        if session_id:
+            req_headers["Mcp-Session-Id"] = session_id
+
+        req_bytes = json.dumps(data_dict).encode("utf-8")
+        req = urllib.request.Request(
+            self.gateway_url,
+            data=req_bytes,
+            headers=req_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp_sid = resp.headers.get("Mcp-Session-Id")
+            if resp_sid and not self.session_id:
+                self.session_id = resp_sid
+
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            if "application/json" in content_type:
+                body = resp.read().decode("utf-8").strip()
+                if body and on_event is not None:
+                    parsed = json.loads(body)
+                    for ev in parsed if isinstance(parsed, list) else [parsed]:
+                        on_event(ev)
+                return
+
+            for resp_line in resp:
+                resp_str = resp_line.decode("utf-8").strip()
+                if resp_str.startswith("data:"):
+                    data_payload = resp_str[5:].strip()
+                    if data_payload and on_event is not None:
+                        on_event(json.loads(data_payload))
+
+    def _initialize_session(self, msg_id=0, failed_session_id=None):
+        """Initializes (or re-initializes) the upstream MCP gateway session."""
+        with self._session_lock:
+            # Skip re-init if another thread already replaced the stale session.
+            if failed_session_id is not None and self.session_id != failed_session_id:
+                return []
+
+            self.session_id = None
+            init_req = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "agy-client", "version": "1.0.0"},
+                },
+            }
+            events = []
+            self._post_gateway(
+                init_req, on_event=events.append, timeout=30, session_id=None
+            )
+            try:
+                self._post_gateway(
+                    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    timeout=15,
+                    session_id=self.session_id,
+                )
+            except (urllib.error.URLError, OSError):
+                pass
+            return events
+
+    def handle_discover(self, msg_id):
+        """Translates server/discover to legacy initialize."""
+        try:
+            events = self._initialize_session(msg_id=msg_id)
+        except urllib.error.HTTPError as err:
+            err_body = err.read().decode("utf-8", "replace")
+            self._write_error(msg_id, -32603, err_body)
+            return
+        except (urllib.error.URLError, OSError) as err:
+            self._write_error(msg_id, -32603, str(err))
+            return
+
+        if not events:
+            self._write_error(msg_id, -32603, "empty initialize response from mcp-gateway")
+            return
+
+        for ev in events:
+            res = ev.get("result", {})
+            server_info = res.get("serverInfo") or {
+                "name": "mcp-gateway",
+                "version": "0.1.0",
+            }
+            discover_res = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "cacheScope": "private",
+                    "capabilities": res.get("capabilities", {}),
+                    "resultType": "complete",
+                    "supportedVersions": ["2026-07-28", "2024-11-05"],
+                    "ttlMs": 0,
+                    "_meta": {
+                        "io.modelcontextprotocol/serverInfo": server_info
+                    },
+                },
+            }
+            self._write_stdout(discover_res)
+
+    def handle_message(self, msg):
+        """Processes a single JSON-RPC message on its own worker thread."""
+        msg = self._strip_meta_protocol_version(msg)
+        method = msg.get("method")
+        msg_id = msg.get("id")
+        is_request = method is not None and msg_id is not None
+        # subscriptions/listen holds an SSE stream open for server notifications & pings.
+        timeout = None if method == "subscriptions/listen" else 120
+
+        used_sid = self.session_id
+        try:
+            self._post_gateway(
+                msg,
+                on_event=self._write_stdout,
+                timeout=timeout,
+                session_id=used_sid,
+            )
+            return
+        except urllib.error.HTTPError as err:
+            err_body = err.read().decode("utf-8", "replace")
+            if (
+                err.code == 404
+                and "session not found" in err_body.lower()
+                and used_sid is not None
+                and method != "initialize"
+            ):
+                try:
+                    self._initialize_session(failed_session_id=used_sid)
+                    self._post_gateway(
+                        msg,
+                        on_event=self._write_stdout,
+                        timeout=timeout,
+                        session_id=self.session_id,
+                    )
+                    return
+                except urllib.error.HTTPError as retry_err:
+                    err_body = retry_err.read().decode("utf-8", "replace")
+                except (urllib.error.URLError, OSError) as retry_err:
+                    if is_request:
+                        self._write_error(msg_id, -32603, str(retry_err))
+                    return
+            if is_request:
+                self._write_error(msg_id, -32601, err_body)
+        except (urllib.error.URLError, OSError) as err:
+            if is_request:
+                self._write_error(msg_id, -32603, str(err))
+
+    def run(self):
+        """Reads stdin line by line and dispatches JSON-RPC messages."""
+        rpc_threads = []
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            method = msg.get("method")
+            if method == "server/discover":
+                # Run discovery synchronously so session_id is ready for subsequent messages.
+                self.handle_discover(msg.get("id"))
+            elif method == "subscriptions/listen":
+                # Long-lived SSE stream: leave daemonized so stdin EOF exits immediately.
+                threading.Thread(
+                    target=self.handle_message, args=(msg,), daemon=True
+                ).start()
+            else:
+                t = threading.Thread(
+                    target=self.handle_message, args=(msg,), daemon=True
+                )
+                t.start()
+                rpc_threads = [w for w in rpc_threads if w.is_alive()]
+                rpc_threads.append(t)
+
+        for t in rpc_threads:
+            t.join()
+
+
+def main():
+    """Main entrypoint for the bridge process."""
+    bridge = McpGatewayBridge()
+    bridge.run()
+
+
+if __name__ == "__main__":
+    main()

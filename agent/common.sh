@@ -13,7 +13,8 @@ export PREFERENCES_WORKSPACE_AGENT="$(command -v workspace &>/dev/null && worksp
 export PREFERENCES_AGENT_RUN_DIR="$PREFERENCES_WORKSPACE_AGENT/mcp"
 
 # CLI specific settings
-export PREFERENCES_AGY_SBX_KIT="$PREFERENCES_AGENT_CLI_DIR/agy/sbx-kit"
+export PREFERENCES_AGY_SBX_KIT="docker.io/olegselajev241/agy-sbx-kit:latest"
+export PREFERENCES_AGY_SBX_MIXIN="$PREFERENCES_AGENT_CLI_DIR/agy/sbx-mixin"
 
 export PREFERENCES_AGENT_CONV_DIR="$PREFERENCES_WORKSPACE_AGENT/sbx/conversation"
 

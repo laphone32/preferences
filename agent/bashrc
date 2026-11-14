@@ -44,7 +44,8 @@ function launchAgent {
             daemon_status=$?
         elif [[ "$daemon_output" =~ "daemon is not running" ]] || ! sbx daemon status </dev/null 2>/dev/null | grep -qi "running"; then
             echo "🔄 Docker Sandboxes (sbx) daemon is not running. Starting daemon..." >&2
-            sbx daemon start </dev/null &>/dev/null || true
+            # Must detach: without -d, 'sbx daemon start' runs the daemon in the foreground and never returns
+            sbx daemon start -d </dev/null &>/dev/null || true
             daemon_output=$(sbx ls -q </dev/null 2>&1)
             daemon_status=$?
         fi
@@ -112,12 +113,20 @@ function launchAgent {
             sandbox_name="${BASH_REMATCH[1]}"
             i=$((i + 1))
             continue
+        elif [ "$curr" = "--agent" ] && [ $((i + 1)) -lt ${#sbx_prefix[@]} ]; then
+            agent_name="${sbx_prefix[$((i + 1))]}"
+            i=$((i + 2))
+            continue
+        elif [[ "$curr" =~ ^--agent=(.*)$ ]]; then
+            agent_name="${BASH_REMATCH[1]}"
+            i=$((i + 1))
+            continue
         elif [ "$curr" = "--kit" ] && [ $((i + 1)) -lt ${#sbx_prefix[@]} ]; then
-            kit_ref="${sbx_prefix[$((i + 1))]}"
+            extra_create_flags+=("--kit" "${sbx_prefix[$((i + 1))]}")
             i=$((i + 2))
             continue
         elif [[ "$curr" =~ ^--kit=(.*)$ ]]; then
-            kit_ref="${BASH_REMATCH[1]}"
+            extra_create_flags+=("$curr")
             i=$((i + 1))
             continue
         elif [[ "$curr" =~ ^- ]]; then
@@ -144,6 +153,9 @@ function launchAgent {
             agent_name="$(grep -E '^name:' "$kit_ref/spec.yaml" | head -n 1 | awk '{print $2}')"
         else
             agent_name="$(basename "$kit_ref")"
+            agent_name="${agent_name%%@*}"
+            agent_name="${agent_name%%:*}"
+            agent_name="${agent_name%.git*}"
         fi
     fi
 
@@ -211,8 +223,8 @@ function syncAgentSkills() {
 # =====================================================================
 # CLI wrappers
 # =====================================================================
-# Antigravity CLI (uses custom base sbx-kit)
-replace 'agy' '' 'launchAgent "${PREFERENCES_AGY_SBX_KIT}" . --'
+# Antigravity CLI (upstream v3 OCI workload + local MCP gateway v3 mixin)
+replace 'agy' '' 'launchAgent --agent agy "${PREFERENCES_AGY_SBX_KIT}" --kit "${PREFERENCES_AGY_SBX_MIXIN}" . --'
 
 # Claude Code (built-in sbx kit, no custom base kit needed)
 replace 'claude' '' 'launchAgent claude . --'
