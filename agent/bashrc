@@ -188,23 +188,28 @@ function launchAgent {
             create_args+=("${extra_create_flags[@]}")
         fi
 
-        sbx create "${create_args[@]}" </dev/null
+        sbx create "${create_args[@]}" </dev/null || return $?
     fi
 
     # Step B: Ensure persistent conversation directory is mounted per sandbox
     local guest_conv_dir="$(get_agent_guest_conversation_dir "$agent_name")"
     if [ $is_help_or_version -eq 0 ] && [ -n "$guest_conv_dir" ]; then
         local host_conv_dir="$(get_agent_host_conversation_dir "$sandbox_name")"
-        mkdir -p "$host_conv_dir"
+        mkdir -p "$host_conv_dir" || return $?
         if ! sbx inspect "$sandbox_name" </dev/null 2>/dev/null | grep -Fq "$guest_conv_dir"; then
-            sbx run -d --name "$sandbox_name" </dev/null &>/dev/null || true
-            sbx mount "$sandbox_name" "${host_conv_dir}:${guest_conv_dir}:rw" </dev/null &>/dev/null || true
+            sbx run -d --name "$sandbox_name" </dev/null || return $?
+            if ! sbx mount "$sandbox_name" "${host_conv_dir}:${guest_conv_dir}:rw" </dev/null; then
+                echo "Error: Could not mount conversation storage for '$sandbox_name'." >&2
+                return 1
+            fi
         fi
     fi
 
     # Step C: Ensure registered MCP servers are loaded
     for srv in "${mcp_load_servers[@]}"; do
-        sbx mcp load "$srv" --sandbox "$sandbox_name" </dev/null &>/dev/null || true
+        if ! sbx mcp load "$srv" --sandbox "$sandbox_name" </dev/null; then
+            echo "Warning: Could not load MCP server '$srv' for '$sandbox_name'." >&2
+        fi
     done
 
     # Step D: Attach and run CLI session
@@ -228,3 +233,6 @@ replace 'agy' '' 'launchAgent --agent agy "${PREFERENCES_AGY_SBX_KIT}" --kit "${
 
 # Claude Code (built-in sbx kit, no custom base kit needed)
 replace 'claude' '' 'launchAgent claude . --'
+
+# Codex CLI (built-in sbx kit, no custom base kit needed)
+replace 'codex' '' 'launchAgent codex . --'

@@ -27,6 +27,9 @@ function get_agent_guest_conversation_dir() {
         claude)
             echo "/home/agent/.claude/projects"
             ;;
+        codex)
+            echo "/home/agent/.codex/sessions"
+            ;;
         *)
             echo "/home/agent/.${agent_name}/conversations"
             ;;
