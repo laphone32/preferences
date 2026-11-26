@@ -24,6 +24,18 @@ RTM_NEWROUTE = 24
 
 DEBOUNCE_SECONDS = 2.5
 MIN_INTERVAL_SECONDS = 20.0
+HOOK_TIMEOUT_SECONDS = 30
+
+# A hook exiting with EX_TEMPFAIL asks to be run again later (e.g. network not
+# settled yet, captive portal, offline). Retries back off exponentially and are
+# superseded by the next event-triggered run.
+RETRY_EXIT_CODE = 75
+RETRY_BASE_SECONDS = 60.0
+RETRY_MAX_SECONDS = 600.0
+RETRY_MAX_ATTEMPTS = 8
+
+# hook path -> {"at": epoch seconds, "attempt": next attempt number}
+retries = {}
 
 def get_workspace_dir():
     pref_dir = os.environ.get("PREFERENCES_DIR", os.path.expanduser("~/personal/preferences"))
@@ -55,13 +67,10 @@ def get_module_name(hook_path, ws_dir):
     except (ValueError, OSError):
         return "unknown"
 
-def run_hooks():
-    ws = get_workspace_dir()
+def list_hooks(ws):
     pattern = os.path.join(ws, "*", "network-hooks.d", "*.sh")
-    hooks = sorted(glob.glob(pattern))
-
-    log(f"▶ Dispatched network hooks (Found: {len(hooks)})")
-    for hook in hooks:
+    hooks = []
+    for hook in sorted(glob.glob(pattern)):
         if os.path.islink(hook) and not os.path.exists(hook):
             log(f"🧹 Removing stale hook symlink: {os.path.basename(hook)}")
             try:
@@ -69,34 +78,87 @@ def run_hooks():
             except OSError as e:
                 log(f"  ⚠ Failed to remove stale symlink {hook}: {e}")
             continue
+        hooks.append(hook)
+    return hooks
 
-        hook_name = os.path.basename(hook)
-        mod_name = get_module_name(hook, ws)
-        log(f"  ▶ Executing [{mod_name}:{hook_name}]")
+def log_output(res):
+    for stream, text in (("stdout", res.stdout), ("stderr", res.stderr)):
+        if text and text.strip():
+            for line in text.strip().splitlines():
+                log(f"     [{stream}] {line}")
 
-        try:
-            res = subprocess.run(
-                ["/usr/bin/env", "bash", hook],
-                cwd=os.path.dirname(hook),
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False
-            )
-            if res.returncode == 0:
-                log(f"  🟢 Success [{mod_name}:{hook_name}] (Exit 0)")
-                if res.stdout.strip():
-                    for line in res.stdout.strip().splitlines():
-                        log(f"     [stdout] {line}")
-            else:
-                log(f"  🔴 Failed [{mod_name}:{hook_name}] (Exit {res.returncode})")
-                if res.stderr.strip():
-                    for line in res.stderr.strip().splitlines():
-                        log(f"     [stderr] {line}")
-        except subprocess.TimeoutExpired:
-            log(f"  ⚠ Timeout [{mod_name}:{hook_name}] after 15s")
-        except (subprocess.SubprocessError, OSError) as e:
-            log(f"  🔴 Error executing [{mod_name}:{hook_name}]: {e}")
+def run_hook(hook, ws, trigger, attempt):
+    """Run one hook; returns its exit code, or None on timeout/error."""
+    hook_name = os.path.basename(hook)
+    mod_name = get_module_name(hook, ws)
+    tag = f"[{mod_name}:{hook_name}]"
+    log(f"  ▶ Executing {tag} (trigger: {trigger}, attempt: {attempt})")
+
+    env = dict(os.environ,
+               PREFERENCES_NETWORK_TRIGGER=trigger,
+               PREFERENCES_NETWORK_HOOK_ATTEMPT=str(attempt))
+    try:
+        res = subprocess.run(
+            ["/usr/bin/env", "bash", hook],
+            cwd=os.path.dirname(hook),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=HOOK_TIMEOUT_SECONDS,
+            check=False
+        )
+    except subprocess.TimeoutExpired:
+        log(f"  ⚠ Timeout {tag} after {HOOK_TIMEOUT_SECONDS}s")
+        return None
+    except (subprocess.SubprocessError, OSError) as e:
+        log(f"  🔴 Error executing {tag}: {e}")
+        return None
+
+    if res.returncode == 0:
+        log(f"  🟢 Success {tag} (Exit 0)")
+    elif res.returncode == RETRY_EXIT_CODE:
+        log(f"  ⏳ Retry requested {tag} (Exit {RETRY_EXIT_CODE})")
+    else:
+        log(f"  🔴 Failed {tag} (Exit {res.returncode})")
+    log_output(res)
+    return res.returncode
+
+def schedule_retry(hook, rc, attempt):
+    if rc != RETRY_EXIT_CODE:
+        retries.pop(hook, None)
+        return
+    hook_name = os.path.basename(hook)
+    if attempt >= RETRY_MAX_ATTEMPTS:
+        retries.pop(hook, None)
+        log(f"  ✋ Giving up retrying {hook_name} after {attempt} attempts (waiting for next network event).")
+        return
+    delay = min(RETRY_BASE_SECONDS * (2 ** (attempt - 1)), RETRY_MAX_SECONDS)
+    retries[hook] = {"at": time.time() + delay, "attempt": attempt + 1}
+    log(f"  ⏳ Scheduled retry of {hook_name} in {delay:.0f}s (attempt {attempt + 1}).")
+
+def run_hooks(trigger):
+    ws = get_workspace_dir()
+    hooks = list_hooks(ws)
+    log(f"▶ Dispatched network hooks (Found: {len(hooks)}, trigger: {trigger})")
+    # A full run supersedes pending retries: every hook gets a fresh attempt 1.
+    retries.clear()
+    for hook in hooks:
+        schedule_retry(hook, run_hook(hook, ws, trigger, 1), 1)
+
+def run_due_retries():
+    ws = get_workspace_dir()
+    now = time.time()
+    for hook, info in sorted(retries.items()):
+        if info["at"] > now:
+            continue
+        del retries[hook]
+        if not os.path.exists(hook):
+            continue
+        log(f"▶ Retrying network hook {os.path.basename(hook)}")
+        schedule_retry(hook, run_hook(hook, ws, "retry", info["attempt"]), info["attempt"])
+
+def next_retry_time():
+    return min((info["at"] for info in retries.values()), default=None)
 
 EVENT_NAMES = {
     RTM_NEWLINK: "RTM_NEWLINK",
@@ -117,16 +179,17 @@ def main():
 
     log("🌐 Preferences Netlink Network Watcher initialized.")
     # Initial startup run
-    run_hooks()
+    run_hooks("startup")
     last_run_time = time.time()
     pending_trigger_time = None
     pending_event_types = set()
+    last_event_time = 0.0
 
     while True:
         timeout = None
-        if pending_trigger_time is not None:
-            remaining = pending_trigger_time - time.time()
-            timeout = max(0.0, remaining)
+        wake_times = [t for t in (pending_trigger_time, next_retry_time()) if t is not None]
+        if wake_times:
+            timeout = max(0.0, min(wake_times) - time.time())
 
         try:
             readable, _, _ = select.select([sock], [], [], timeout)
@@ -144,7 +207,12 @@ def main():
                     if msg_type in (RTM_NEWLINK, RTM_NEWADDR, RTM_NEWROUTE):
                         event_name = EVENT_NAMES.get(msg_type, f"RTM_MSG_{msg_type}")
                         pending_event_types.add(event_name)
-                        pending_trigger_time = time.time() + DEBOUNCE_SECONDS
+                        # Debounce, but never earlier than the rate limit allows:
+                        # events inside the minimum interval are deferred, not dropped.
+                        now = time.time()
+                        last_event_time = now
+                        pending_trigger_time = max(now + DEBOUNCE_SECONDS,
+                                                   last_run_time + MIN_INTERVAL_SECONDS)
                     offset += (msg_len + 3) & ~3
             except (BlockingIOError, struct.error, OSError):
                 pass
@@ -154,13 +222,17 @@ def main():
             events_desc = ", ".join(sorted(pending_event_types)) if pending_event_types else "UNKNOWN"
             pending_event_types.clear()
 
-            now = time.time()
-            if now - last_run_time >= MIN_INTERVAL_SECONDS:
-                log(f"⚡ Network event settled [{events_desc}] (debounce passed).")
-                run_hooks()
-                last_run_time = time.time()
+            deferred = time.time() - last_event_time - DEBOUNCE_SECONDS
+            if deferred > 0.5:
+                log(f"⚡ Network event settled [{events_desc}] (deferred {deferred:.1f}s by rate limit).")
             else:
-                log(f"ℹ Rate limit: Skipping sync for [{events_desc}] (within minimum interval).")
+                log(f"⚡ Network event settled [{events_desc}] (debounce passed).")
+            run_hooks("event")
+            last_run_time = time.time()
+
+        next_retry = next_retry_time()
+        if next_retry is not None and time.time() >= next_retry:
+            run_due_retries()
 
 if __name__ == "__main__":
     main()
