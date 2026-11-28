@@ -85,6 +85,9 @@ function module_install() {
     installPreferencesSymlink "$PREFERENCES_KITTY_CONFIG/kitty_path.py" "$PREFERENCES_KITTY_LOCAL/kitty_path.py"
     installPreferencesSymlink "$PREFERENCES_KITTY_CONFIG/watcher.py" "$PREFERENCES_KITTY_LOCAL/watcher.py"
 
+    # hints kitten custom matcher (alt+x)
+    installPreferencesSymlink "$PREFERENCES_KITTY_CONFIG/kitty_hints.py" "$PREFERENCES_KITTY_LOCAL/kitty_hints.py"
+
     # configs
     installPreferencesSymlink "$PREFERENCES_KITTY_CONFIG/kitty.conf" "$PREFERENCES_KITTY_LOCAL/kitty.conf"
     installPreferencesSymlink "$PREFERENCES_WORKSPACE_KITTY/device_font.conf" "$PREFERENCES_KITTY_LOCAL/device_font.conf"

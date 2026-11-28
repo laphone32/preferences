@@ -23,7 +23,7 @@ fi
 # 2. Normalize raw filesystem paths (or relative paths) to file:// protocol
 if [[ "$input" == /* ]]; then
     input="file://$input"
-elif [[ "$input" == ./* ]] || [[ "$input" == ../* ]]; then
+elif [[ "$input" == ./* ]] || [[ "$input" == ../* ]] || [[ "$input" != *://* && ( "$input" == */* || -e "$input" ) ]]; then
     input="file://$(pwd)/$input"
 fi
 
