@@ -191,16 +191,43 @@ function launchAgent {
         sbx create "${create_args[@]}" </dev/null || return $?
     fi
 
-    # Step B: Ensure persistent conversation directory is mounted per sandbox
-    local guest_conv_dir="$(get_agent_guest_conversation_dir "$agent_name")"
-    if [ $is_help_or_version -eq 0 ] && [ -n "$guest_conv_dir" ]; then
+    # Step B: Ensure per-sandbox host storage is mounted and the agent knows about it
+    #   - conversation directory: persisted on the host
+    #   - artifact directory: same path on host and guest, so printed paths open directly
+    if [ $is_help_or_version -eq 0 ]; then
+        local guest_conv_dir="$(get_agent_guest_conversation_dir "$agent_name")"
         local host_conv_dir="$(get_agent_host_conversation_dir "$sandbox_name")"
-        mkdir -p "$host_conv_dir" || return $?
-        if ! sbx inspect "$sandbox_name" </dev/null 2>/dev/null | grep -Fq "$guest_conv_dir"; then
+        local host_artifact_dir="$(get_agent_host_artifact_dir "$sandbox_name")"
+        local mount_specs=()
+        local sandbox_info="$(sbx inspect "$sandbox_name" </dev/null 2>/dev/null || true)"
+
+        if [ -n "$guest_conv_dir" ] && ! grep -Fq "$guest_conv_dir" <<<"$sandbox_info"; then
+            mkdir -p "$host_conv_dir" || return $?
+            mount_specs+=("${host_conv_dir}:${guest_conv_dir}:rw")
+        fi
+        if ! grep -Fq "$host_artifact_dir" <<<"$sandbox_info"; then
+            mkdir -p "$host_artifact_dir" || return $?
+            mount_specs+=("${host_artifact_dir}:${host_artifact_dir}:rw")
+        fi
+
+        if [ ${#mount_specs[@]} -gt 0 ]; then
             sbx run -d --name "$sandbox_name" </dev/null || return $?
-            if ! sbx mount "$sandbox_name" "${host_conv_dir}:${guest_conv_dir}:rw" </dev/null; then
-                echo "Error: Could not mount conversation storage for '$sandbox_name'." >&2
-                return 1
+            local spec
+            for spec in "${mount_specs[@]}"; do
+                if ! sbx mount "$sandbox_name" "$spec" </dev/null; then
+                    echo "Error: Could not mount '${spec%%:*}' into '$sandbox_name'." >&2
+                    return 1
+                fi
+            done
+        fi
+
+        # Tell the agent where to put files meant for the user (idempotent marker block)
+        local guest_instruction_file="$(get_agent_guest_instruction_file "$agent_name")"
+        if [ -n "$guest_instruction_file" ]; then
+            local instruction="$(sed "s|{{ARTIFACT_DIR}}|$host_artifact_dir|g" "$PREFERENCES_AGENT_SBX_SHARE/artifact.md")"
+            if ! sbx exec "$sandbox_name" sh -c "$(cat "$PREFERENCES_AGENT_SBX_SHARE/install-instruction.sh")" \
+                sh "$guest_instruction_file" artifact "$instruction" </dev/null; then
+                echo "Warning: Could not install artifact instructions into '$guest_instruction_file'." >&2
             fi
         fi
     fi
@@ -211,6 +238,9 @@ function launchAgent {
             echo "Warning: Could not load MCP server '$srv' for '$sandbox_name'." >&2
         fi
     done
+
+    # Refresh the cached mount table used by xdg-open-file when the daemon is down
+    get_agent_sbx_mount_table &>/dev/null || true
 
     # Step D: Attach and run CLI session
     sbx run --name "$sandbox_name" -- "${cli_args[@]}"

@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# File: agent/bin/xdg-open-file
+#
+# Open a file path clicked in the terminal, including paths printed by agents in sandboxes.
+#   1. Translate: the path exists on the host, or maps onto it through a sandbox mount
+#      (workspace, artifact dir, conversation dirs, ...). Opens the live file; works
+#      for stopped sandboxes too.
+#   2. Fetch: the path only exists inside a running sandbox (e.g. /tmp). Copy it, plus
+#      the assets it needs, to $PREFERENCES_AGENT_FETCH_DIR/<sandbox>/<path> and open the copy.
 set -eo pipefail
 
 RAW_PATH="${1:-}"
@@ -6,42 +14,19 @@ if [ -z "$RAW_PATH" ]; then
     exit 0
 fi
 
-# 1. Clean line/column numbers (e.g. :14, :14:5, #L10-L20) and punctuation
-clean_path="$(echo "$RAW_PATH" | sed -E 's/(:[0-9]+(:[0-9]+)?|#L[0-9]+(-L[0-9]+)?)$//')"
+# Clean surrounding quotes/brackets/punctuation, then line/column numbers (e.g. :14, :14:5, #L10-L20)
 sq="'"
-clean_path="${clean_path#[\(\[$sq\"<]}"
-clean_path="${clean_path%[\)\]$sq\">.,:;!]}"
-
-TO_OPEN=""
-
-if [ -e "$clean_path" ]; then
-    # 2. Host-First: Physical file exists on host
-    TO_OPEN="$clean_path"
-else
-    # 3. Sandbox Resolution: Check conversation cache via agent/common.sh
-    pref_dir="${PREFERENCES_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)}"
-    export PREFERENCES_DIR="$pref_dir"
-    source "$pref_dir/agent/common.sh" 2>/dev/null || true
-
-    conv_base="${PREFERENCES_AGENT_CONV_DIR:-${PREFERENCES_WORKSPACE_AGENT:-$pref_dir/.workspace/agent}/sbx/conversation}"
-    host_file=""
-
-    if [ -d "$conv_base" ]; then
-        uuid_regex='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
-
-        # Search by UUID directory + filename across sandbox folders
-        if [[ "$clean_path" =~ ($uuid_regex/[^/]+)$ ]]; then
-            host_file="$(find "$conv_base" -path "*/${BASH_REMATCH[1]}" -print -quit 2>/dev/null || true)"
-        fi
-
-        # Search relative path after 'brain/' or 'conversations/'
-        if [ -z "$host_file" ] && [[ "$clean_path" =~ brain/(.*)$ ]]; then
-            host_file="$(find "$conv_base" -path "*/${BASH_REMATCH[1]}" -print -quit 2>/dev/null || true)"
-        fi
-    fi
-
-    TO_OPEN="${host_file:-$clean_path}"
-fi
+strip_trailing() {
+    while [ "${clean_path%[\)\]$sq\">.,:;!]}" != "$clean_path" ]; do
+        clean_path="${clean_path%[\)\]$sq\">.,:;!]}"
+    done
+}
+clean_path="${RAW_PATH#[\(\[$sq\"<]}"
+strip_trailing
+clean_path="$(printf '%s' "$clean_path" | sed -E 's/(:[0-9]+(:[0-9]+)?|#L[0-9]+(-L[0-9]+)?)$//')"
+strip_trailing
+clean_path="${clean_path%/}"
+[ -n "$clean_path" ] || clean_path="/"
 
 # Detect default OS opener (xdg-open on Linux, open on macOS)
 OPENER="xdg-open"
@@ -49,4 +34,75 @@ if ! command -v xdg-open &>/dev/null && command -v open &>/dev/null; then
     OPENER="open"
 fi
 
-exec "$OPENER" "$TO_OPEN"
+notify() {
+    echo "xdg-open-file: $*" >&2
+    if command -v notify-send &>/dev/null; then
+        notify-send -a "xdg-open-file" "Open file" "$*" &>/dev/null || true
+    fi
+}
+
+open_path() {
+    exec "$OPENER" "$1"
+}
+
+# 0. Plain host path (workspace, artifact dir, anything on the host)
+if [ -e "$clean_path" ]; then
+    open_path "$clean_path"
+fi
+
+pref_dir="${PREFERENCES_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)}"
+export PREFERENCES_DIR="$pref_dir"
+source "$pref_dir/agent/common.sh" 2>/dev/null || true
+
+mount_table="$(get_agent_sbx_mount_table 2>/dev/null || true)"
+
+# 1. Translate through sandbox mounts, longest guest prefix first
+while IFS=$'\t' read -r _len sb_name sb_host sb_guest; do
+    [ -n "$sb_guest" ] || continue
+    if [ "$clean_path" = "$sb_guest" ] || [[ "$clean_path" == "${sb_guest%/}/"* ]]; then
+        candidate="${sb_host%/}${clean_path#"${sb_guest%/}"}"
+        if [ -e "$candidate" ]; then
+            open_path "$candidate"
+        fi
+    fi
+done < <(printf '%s\n' "$mount_table" | awk -F'\t' 'NF >= 4 && $4 != "" {print length($4) "\t" $1 "\t" $3 "\t" $4}' | sort -t$'\t' -k1,1nr)
+
+# 2. Fetch from running sandboxes only (sbx exec would start a stopped one)
+if command -v sbx &>/dev/null && [[ "$clean_path" == /* ]]; then
+    pack_script="$(cat "$PREFERENCES_AGENT_SBX_SHARE/fetch-pack.sh")"
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "$tmp_dir"' EXIT
+
+    # Drop copies nobody opened for a week
+    if [ -d "$PREFERENCES_AGENT_FETCH_DIR" ]; then
+        find "$PREFERENCES_AGENT_FETCH_DIR" -mindepth 1 -mtime +7 -delete 2>/dev/null || true
+    fi
+
+    while IFS= read -r sb_name; do
+        [ -n "$sb_name" ] || continue
+        rc=0
+        sbx exec "$sb_name" sh -c "$pack_script" sh "$clean_path" \
+            </dev/null >"$tmp_dir/pack.tar" 2>"$tmp_dir/pack.err" || rc=$?
+        [ "$rc" -eq 3 ] && continue
+
+        messages="$(grep '^sbx-fetch:' "$tmp_dir/pack.err" | sed 's/^sbx-fetch: //' || true)"
+        if [ "$rc" -ne 0 ]; then
+            notify "${messages:-could not copy $clean_path from sandbox $sb_name (exit $rc)}"
+            exit 1
+        fi
+
+        dest="$PREFERENCES_AGENT_FETCH_DIR/$sb_name"
+        mkdir -p "$dest"
+        # -m: stamp extraction time so the weekly prune counts from the last open
+        if ! tar -xmf "$tmp_dir/pack.tar" -C "$dest"; then
+            notify "could not unpack $clean_path from sandbox $sb_name"
+            exit 1
+        fi
+        [ -n "$messages" ] && notify "$messages"
+        rm -rf "$tmp_dir"
+        open_path "$dest$clean_path"
+    done < <(printf '%s\n' "$mount_table" | awk -F'\t' '$2 == "running" {print $1}' | sort -u)
+fi
+
+# 3. Nothing matched: let the opener report it
+open_path "$clean_path"
